@@ -49,14 +49,13 @@ function Configurator({ product, editItem, onClose }: { product: Product; editIt
   const [img, setImg] = useState(0);
   const [busy, setBusy] = useState(false);
   const sizes = orderedSizes(product, settings);
-  const firstAvailableSize = sizes.find((s) => (product.sizesAndStock[s] ?? 0) > 0) ?? '';
 
   const form = useForm<CustomizeValues>({
     resolver: zodResolver(customizeSchema),
     mode: 'onChange',
     defaultValues: {
       sleeve: editItem?.sleeve ?? product.sleeveOptions[0] ?? 'half',
-      size: editItem?.size ?? firstAvailableSize,
+      size: editItem?.size ?? '',
       mode: editItem?.nameNumber.mode ?? 'none',
       importedId: editItem?.nameNumber.mode === 'imported' ? editItem.nameNumber.id : '',
       customName: editItem?.nameNumber.mode === 'custom' ? editItem.nameNumber.name : '',
@@ -184,10 +183,25 @@ function Configurator({ product, editItem, onClose }: { product: Product; editIt
           {/* Size */}
           <section aria-labelledby="size-h">
             <div className="mb-2.5 flex items-baseline justify-between">
-              <h3 id="size-h" className="text-sm font-bold">Size</h3>
-              {errors.size && <span role="alert" className="text-xs font-medium text-danger">Choose a size to continue</span>}
+              <h3 id="size-h" className="text-sm font-bold">
+                Size <span className="text-danger">*</span>
+              </h3>
+              {errors.size ? (
+                <span role="alert" className="text-xs font-semibold text-danger">Choose a size to continue</span>
+              ) : !v.size ? (
+                <span className="text-xs text-muted-foreground">Select a size</span>
+              ) : (
+                <span className="text-xs font-semibold text-foreground">Selected: {v.size}</span>
+              )}
             </div>
-            <div className="grid grid-cols-5 gap-1.5 sm:gap-2" role="radiogroup" aria-labelledby="size-h">
+            <div
+              className={cn(
+                'grid grid-cols-5 gap-1.5 rounded-lg sm:gap-2',
+                errors.size && 'p-1.5 ring-1 ring-danger/60'
+              )}
+              role="radiogroup"
+              aria-labelledby="size-h"
+            >
               {sizes.map((s) => {
                 const n = product.sizesAndStock[s] ?? 0;
                 return (
