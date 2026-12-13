@@ -2,6 +2,7 @@ import { create } from "zustand";
 import {
   createUserWithEmailAndPassword,
   onAuthStateChanged,
+  sendEmailVerification,
   sendPasswordResetEmail,
   signInWithEmailAndPassword,
   signInWithPopup,
@@ -31,6 +32,7 @@ import {
   verifyTotpCode,
   type KnownDevice,
 } from "@/lib/security";
+import { validateEmailAddress } from "@/lib/validation";
 import type { UserProfile } from "@/lib/types";
 
 export interface ExtendedUserProfile extends UserProfile {
@@ -49,17 +51,24 @@ interface AuthState {
   pending2FA: boolean;
   init: () => () => void;
   signIn: (identifier: string, password: string) => Promise<{ requires2FA: boolean }>;
+  resendVerification: (identifier: string, password: string) => Promise<string>;
   verifyTwoFactor: (code: string) => Promise<void>;
   cancelTwoFactor: () => Promise<void>;
   enableTwoFactor: (secret: string, code: string, backupCodes: string[]) => Promise<void>;
   disableTwoFactor: () => Promise<void>;
-  signUp: (name: string, username: string, email: string, password: string) => Promise<void>;
+  signUp: (name: string, username: string, email: string, password: string) => Promise<string>;
   google: () => Promise<{ requires2FA: boolean }>;
   reset: (identifier: string) => Promise<string>;
   logout: () => Promise<void>;
 }
 
 const inflight = new Map<string, Promise<void>>();
+let isRegistering = false;
+
+function isUnverifiedPasswordUser(user: User): boolean {
+  const usesPassword = user.providerData.some((p) => p.providerId === "password");
+  return usesPassword && !user.emailVerified;
+}
 
 function ensureProfile(u: User, extra?: { name?: string; username?: string }) {
   const existing = inflight.get(u.uid);
@@ -121,6 +130,15 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         set({ user: null, profile: null, isAdmin: false, pending2FA: false, ready: true });
         return;
       }
+
+      // Block unverified email/password accounts from holding an active session
+      if (isUnverifiedPasswordUser(user)) {
+        if (isRegistering) return;
+        await signOut(auth);
+        set({ user: null, profile: null, isAdmin: false, pending2FA: false, ready: true });
+        return;
+      }
+
       set({ user, ready: false });
       try {
         const token = await user.getIdTokenResult(true);
@@ -170,34 +188,13 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       throw new Error(`Too many failed attempts. Please wait ${locked} seconds before trying again.`);
     }
 
+    let cred;
+    let email = "";
     try {
-      const email = await resolveIdentifierToEmail(identifier);
-      const cred = await signInWithEmailAndPassword(auth, email, password);
+      email = await resolveIdentifierToEmail(identifier);
+      cred = await signInWithEmailAndPassword(auth, email, password);
       clearFailedAttempts(identifier);
       clearFailedAttempts(email);
-
-      const snap = await getDoc(doc(db, "users", cred.user.uid));
-      const prof = snap.exists() ? (snap.data() as ExtendedUserProfile) : undefined;
-      const needs2FA = Boolean(prof?.twoFactorEnabled && prof?.twoFactorSecret);
-
-      if (needs2FA) {
-        sessionStorage.removeItem(`orbric_2fa_ok_${cred.user.uid}`);
-        set({ pending2FA: true });
-        return { requires2FA: true };
-      }
-
-      const isNewDevice = await handleDeviceLoginCheck({
-        uid: cred.user.uid,
-        email: cred.user.email || email,
-        name: prof?.name || cred.user.displayName || "",
-        phone: prof?.phone,
-        knownDevices: prof?.knownDevices,
-      });
-      if (isNewDevice) {
-        toast.warning("New device login detected! A security alert has been sent.");
-      }
-
-      return { requires2FA: false };
     } catch (err) {
       const code = (err as { code?: string })?.code ?? "";
       const isAuthFailure =
@@ -218,6 +215,51 @@ export const useAuthStore = create<AuthState>((set, get) => ({
         );
       }
       throw err;
+    }
+
+    // Enforce email verification before allowing access
+    if (isUnverifiedPasswordUser(cred.user)) {
+      await signOut(auth);
+      throw new Error("EMAIL_NOT_VERIFIED");
+    }
+
+    const snap = await getDoc(doc(db, "users", cred.user.uid));
+    const prof = snap.exists() ? (snap.data() as ExtendedUserProfile) : undefined;
+    const needs2FA = Boolean(prof?.twoFactorEnabled && prof?.twoFactorSecret);
+
+    if (needs2FA) {
+      sessionStorage.removeItem(`orbric_2fa_ok_${cred.user.uid}`);
+      set({ pending2FA: true });
+      return { requires2FA: true };
+    }
+
+    const isNewDevice = await handleDeviceLoginCheck({
+      uid: cred.user.uid,
+      email: cred.user.email || email,
+      name: prof?.name || cred.user.displayName || "",
+      phone: prof?.phone,
+      knownDevices: prof?.knownDevices,
+    });
+    if (isNewDevice) {
+      toast.warning("New device login detected! A security alert has been sent.");
+    }
+
+    return { requires2FA: false };
+  },
+
+  resendVerification: async (identifier, password) => {
+    const email = await resolveIdentifierToEmail(identifier);
+    isRegistering = true;
+    try {
+      const cred = await signInWithEmailAndPassword(auth, email, password);
+      if (cred.user.emailVerified) {
+        return email;
+      }
+      await sendEmailVerification(cred.user);
+      await signOut(auth);
+      return email;
+    } finally {
+      isRegistering = false;
     }
   },
 
@@ -302,6 +344,8 @@ export const useAuthStore = create<AuthState>((set, get) => ({
     if (uErr) throw new Error(uErr);
 
     const normalizedEmail = email.trim().toLowerCase();
+    const emailErr = validateEmailAddress(normalizedEmail);
+    if (emailErr) throw new Error(emailErr);
 
     // Check username availability before creating Auth user
     const usernameRef = doc(db, "usernames", username);
@@ -310,18 +354,29 @@ export const useAuthStore = create<AuthState>((set, get) => ({
       throw new Error("This username is already taken. Please choose another.");
     }
 
-    const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
-    await updateProfile(cred.user, { displayName: name.trim() });
-    await ensureProfile(cred.user, { name: name.trim(), username });
-    await updateDoc(doc(db, "users", cred.user.uid), {
-      name: name.trim(),
-      username,
-    });
-    await setDoc(usernameRef, {
-      uid: cred.user.uid,
-      email: normalizedEmail,
-      createdAt: serverTimestamp(),
-    });
+    isRegistering = true;
+    try {
+      const cred = await createUserWithEmailAndPassword(auth, normalizedEmail, password);
+      await updateProfile(cred.user, { displayName: name.trim() });
+      await ensureProfile(cred.user, { name: name.trim(), username });
+      await updateDoc(doc(db, "users", cred.user.uid), {
+        name: name.trim(),
+        username,
+      });
+      await setDoc(usernameRef, {
+        uid: cred.user.uid,
+        email: normalizedEmail,
+        createdAt: serverTimestamp(),
+      });
+
+      // Send verification email and sign out until verified
+      await sendEmailVerification(cred.user);
+      await signOut(auth);
+      set({ user: null, profile: null, isAdmin: false, pending2FA: false, ready: true });
+      return normalizedEmail;
+    } finally {
+      isRegistering = false;
+    }
   },
 
   google: async () => {

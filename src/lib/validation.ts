@@ -5,6 +5,59 @@ export const NUMBER_RE = /^(?:[0-9]|[1-9][0-9])$/;
 export const PHONE_RE = /^(?:\+?88)?01[3-9]\d{8}$/;
 export const TRX_RE = /^[A-Za-z0-9]{8,14}$/;
 
+export const BLOCKED_EMAIL_DOMAINS = new Set([
+  'tempmail.com',
+  'temp-mail.org',
+  'temp-mail.io',
+  '10minutemail.com',
+  '10minutemail.net',
+  'mailinator.com',
+  'yopmail.com',
+  'yopmail.fr',
+  'yopmail.net',
+  'guerrillamail.com',
+  'guerrillamail.net',
+  'guerrillamail.org',
+  'sharklasers.com',
+  'throwawaymail.com',
+  'fakeinbox.com',
+  'trashmail.com',
+  'getnada.com',
+  'dispostable.com',
+  'maildrop.cc',
+  'mintemail.com',
+  'emailondeck.com',
+  'mohmal.com',
+  'trash-mail.com',
+  'mytemp.email',
+  'example.com',
+  'example.org',
+  'example.net',
+  'test.com',
+  'fake.com',
+  'invalid.com',
+]);
+
+export function validateEmailAddress(email: string): string | null {
+  const cleaned = email.trim().toLowerCase();
+  const parts = cleaned.split('@');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return 'Enter a valid email address.';
+  }
+  const domain = parts[1];
+  if (!domain.includes('.') || domain.startsWith('.') || domain.endsWith('.') || domain.includes('..')) {
+    return 'Enter a valid email domain.';
+  }
+  const tld = domain.split('.').pop() || '';
+  if (tld.length < 2) {
+    return 'Enter a valid email domain.';
+  }
+  if (BLOCKED_EMAIL_DOMAINS.has(domain)) {
+    return 'Disposable, temporary, or fake email addresses are not allowed.';
+  }
+  return null;
+}
+
 export const nameField = z.string().trim().regex(NAME_RE, 'Use 1 to 12 letters (spaces, . \' - allowed).');
 export const numberField = z.string().trim().regex(NUMBER_RE, 'Enter a number from 0 to 99.');
 
@@ -31,7 +84,13 @@ export type CustomizeValues = z.infer<typeof customizeSchema>;
 export const customerSchema = z.object({
   fullName: z.string().trim().min(2, 'Enter your full name'),
   phone: z.string().trim().regex(PHONE_RE, 'Enter a valid Bangladesh mobile number, e.g. 017XXXXXXXX'),
-  email: z.string().trim().email('Enter a valid email'),
+  email: z
+    .string()
+    .trim()
+    .email('Enter a valid email')
+    .refine((v) => validateEmailAddress(v) === null, {
+      message: 'Please use a valid, non-disposable email address',
+    }),
 });
 export const addressSchema = z.object({
   division: z.string().min(1, 'Choose a division'),

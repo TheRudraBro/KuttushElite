@@ -29,6 +29,7 @@ import {
   getLockoutRemainingSeconds,
   validateUsername,
 } from '@/lib/security';
+import { validateEmailAddress } from '@/lib/validation';
 import { errMessage } from '@/lib/utils';
 
 const safeRedirect = (r: string | null) => (r && r.startsWith('/') && !r.startsWith('//') ? r : '/account');
@@ -47,7 +48,13 @@ const registerSchema = z
       .refine((v) => validateUsername(v) === null, {
         message: 'Use 3-20 lowercase letters, numbers, or underscores',
       }),
-    email: z.string().trim().email('Enter a valid email'),
+    email: z
+      .string()
+      .trim()
+      .email('Enter a valid email')
+      .refine((v) => validateEmailAddress(v) === null, {
+        message: 'Disposable or unauthorized email domains are not allowed',
+      }),
     password: z
       .string()
       .min(8, 'Password must be at least 8 characters')
@@ -342,7 +349,7 @@ export function TwoFactorSetupCard({ onDone }: { onDone?: () => void }) {
 }
 
 function LoginForm({ redirect }: { redirect: string }) {
-  const { signIn } = useAuthStore();
+  const { signIn, resendVerification } = useAuthStore();
   const nav = useNavigate();
   const form = useForm<z.infer<typeof loginSchema>>({
     resolver: zodResolver(loginSchema),
@@ -351,6 +358,8 @@ function LoginForm({ redirect }: { redirect: string }) {
   const e = form.formState.errors;
   const identifierVal = form.watch('identifier');
   const [lockSeconds, setLockSeconds] = useState(0);
+  const [needsEmailVerify, setNeedsEmailVerify] = useState(false);
+  const [resending, setResending] = useState(false);
 
   useEffect(() => {
     const update = () => setLockSeconds(getLockoutRemainingSeconds(identifierVal));
@@ -360,6 +369,7 @@ function LoginForm({ redirect }: { redirect: string }) {
   }, [identifierVal]);
 
   const submit = form.handleSubmit(async (v) => {
+    setNeedsEmailVerify(false);
     const rem = getLockoutRemainingSeconds(v.identifier);
     if (rem > 0) {
       setLockSeconds(rem);
@@ -371,10 +381,32 @@ function LoginForm({ redirect }: { redirect: string }) {
         nav(redirect, { replace: true });
       }
     } catch (err) {
+      if ((err as Error).message === 'EMAIL_NOT_VERIFIED') {
+        setNeedsEmailVerify(true);
+        toast.error('Please verify your email address before signing in.');
+        return;
+      }
       setLockSeconds(getLockoutRemainingSeconds(v.identifier));
       toast.error(errMessage(err));
     }
   });
+
+  const handleResend = async () => {
+    const { identifier, password } = form.getValues();
+    if (!identifier.trim() || !password) {
+      toast.error('Enter your email/username and password first.');
+      return;
+    }
+    setResending(true);
+    try {
+      const sentTo = await resendVerification(identifier, password);
+      toast.success(`Verification link sent to ${sentTo}. Check your inbox and spam folder.`);
+    } catch (err) {
+      toast.error(errMessage(err));
+    } finally {
+      setResending(false);
+    }
+  };
 
   const mins = Math.floor(lockSeconds / 60);
   const secs = String(lockSeconds % 60).padStart(2, '0');
@@ -387,6 +419,27 @@ function LoginForm({ redirect }: { redirect: string }) {
         or use username / email
         <span className="h-px flex-1 bg-border" />
       </div>
+
+      {needsEmailVerify && (
+        <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3.5 text-xs">
+          <MailCheck className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-400" />
+          <div className="space-y-2">
+            <p className="font-bold text-foreground">Email verification required</p>
+            <p className="text-muted-foreground">
+              Your email is not verified yet. Open the verification link sent to your inbox (check Spam/Junk too), then sign in again.
+            </p>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              loading={resending}
+              onClick={handleResend}
+            >
+              Resend verification email
+            </Button>
+          </div>
+        </div>
+      )}
 
       {lockSeconds > 0 && (
         <div className="flex items-start gap-2.5 rounded-lg border border-danger/40 bg-danger/10 p-3 text-xs text-danger">
@@ -444,11 +497,9 @@ function LoginForm({ redirect }: { redirect: string }) {
 }
 
 function RegisterForm({
-  redirect,
-  onOffer2FA,
+  onVerificationSent,
 }: {
-  redirect: string;
-  onOffer2FA: () => void;
+  onVerificationSent: (email: string) => void;
 }) {
   const { signUp } = useAuthStore();
   const form = useForm<z.infer<typeof registerSchema>>({
@@ -461,9 +512,9 @@ function RegisterForm({
 
   const submit = form.handleSubmit(async (v) => {
     try {
-      await signUp(v.name, v.username, v.email, v.password);
-      toast.success('Account created! Welcome to ORBRIC.');
-      onOffer2FA();
+      const verifiedEmail = await signUp(v.name, v.username, v.email, v.password);
+      toast.success('Verification email sent! Check your inbox to activate your account.');
+      onVerificationSent(verifiedEmail);
     } catch (err) {
       toast.error(errMessage(err));
     }
@@ -500,7 +551,7 @@ function RegisterForm({
           </Field>
         </div>
         <Field label="Email" error={e.email?.message}>
-          <Input type="email" autoComplete="email" placeholder="you@example.com" aria-invalid={!!e.email} {...form.register('email')} />
+          <Input type="email" autoComplete="email" placeholder="you@gmail.com" aria-invalid={!!e.email} {...form.register('email')} />
         </Field>
         <div className="grid gap-4 sm:grid-cols-2">
           <Field label="Password" error={e.password?.message}>
@@ -559,7 +610,7 @@ function RegisterForm({
         </Button>
       </form>
       <p className="text-center text-[11px] text-muted-foreground">
-        Protected with scrypt password hashing &amp; new-device login alerts.
+        Email verification required. Protected with scrypt password hashing &amp; new-device login alerts.
       </p>
     </div>
   );
@@ -570,10 +621,10 @@ export default function AuthPage({ initial = 'login' }: { initial?: 'login' | 'r
   const redirect = safeRedirect(sp.get('redirect'));
   const { user, ready, pending2FA } = useAuthStore();
   const [tab, setTab] = useState(initial);
-  const [setup2faStep, setSetup2faStep] = useState(false);
+  const [verificationEmail, setVerificationEmail] = useState<string | null>(null);
   const nav = useNavigate();
 
-  if (ready && user && !pending2FA && !setup2faStep) {
+  if (ready && user && !pending2FA) {
     return <Navigate to={redirect} replace />;
   }
 
@@ -609,21 +660,31 @@ export default function AuthPage({ initial = 'login' }: { initial?: 'login' | 'r
               </p>
               <TwoFactorChallenge redirect={redirect} />
             </div>
-          ) : setup2faStep && user ? (
-            <div className="space-y-5">
-              <div>
-                <h2 className="display mb-1 text-3xl">Secure your account</h2>
+          ) : verificationEmail ? (
+            <div className="space-y-5 py-4 text-center">
+              <div className="mx-auto flex h-14 w-14 items-center justify-center rounded-full bg-accent text-white">
+                <MailCheck className="h-7 w-7" />
+              </div>
+              <div className="space-y-2">
+                <h2 className="display text-3xl">Verify your email</h2>
                 <p className="text-sm text-muted-foreground">
-                  Optional: enable Two-Factor Authentication (2FA) for extra protection.
+                  We sent a verification link to{' '}
+                  <span className="font-semibold text-foreground">{verificationEmail}</span>.
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  Click the link in your inbox (or Spam/Junk folder) to activate your account, then sign in below.
                 </p>
               </div>
-              <TwoFactorSetupCard onDone={() => nav(redirect, { replace: true })} />
               <Button
-                variant="outline"
+                size="lg"
                 className="w-full"
-                onClick={() => nav(redirect, { replace: true })}
+                onClick={() => {
+                  setVerificationEmail(null);
+                  setTab('login');
+                  nav('/login', { replace: true });
+                }}
               >
-                Skip for now &amp; continue
+                Continue to Sign in
               </Button>
             </div>
           ) : (
@@ -652,11 +713,10 @@ export default function AuthPage({ initial = 'login' }: { initial?: 'login' | 'r
               <TabsContent value="register">
                 <h2 className="display mb-1 text-3xl">Create your account</h2>
                 <p className="mb-6 text-sm text-muted-foreground">
-                  Choose a unique username and strong password.
+                  Choose a unique username, valid email, and strong password.
                 </p>
                 <RegisterForm
-                  redirect={redirect}
-                  onOffer2FA={() => setSetup2faStep(true)}
+                  onVerificationSent={(email) => setVerificationEmail(email)}
                 />
               </TabsContent>
             </Tabs>
